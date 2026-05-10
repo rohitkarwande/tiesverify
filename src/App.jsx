@@ -1,4 +1,5 @@
 import React, { useState, useRef } from 'react';
+import * as XLSX from 'xlsx';
 
 // ✅ FIXED: Clean URL (no spaces, replaced properly)
 const API_URL = "https://script.google.com/macros/s/AKfycbzvW82LoDMNTYUycjjdfzS2EJHJqHjCmpsd-hzYkT1g6nIAZ3uI2ga_-7jmLuy-GgQusQ/exec";
@@ -122,6 +123,75 @@ function App() {
   const [hasSearchedAdmin, setHasSearchedAdmin] = useState(false);
   
   const [generatingCode, setGeneratingCode] = useState(null);
+  const [bulkUploadResults, setBulkUploadResults] = useState([]);
+
+  const generateUniqueCode = () => {
+    return Math.floor(1000000000 + Math.random() * 9000000000).toString();
+  };
+
+  // Normalise any date value read from Excel/CSV to YYYY-MM-DD string
+  const normalizeDate = (val) => {
+    if (!val) return '';
+    // Excel serial number (numeric string or number)
+    const num = Number(val);
+    if (!isNaN(num) && num > 10000 && num < 100000) {
+      // Convert Excel date serial to JS Date
+      const excelEpoch = new Date(1899, 11, 30);
+      const d = new Date(excelEpoch.getTime() + num * 86400000);
+      return d.toISOString().split('T')[0];
+    }
+    // Already a Date object
+    if (val instanceof Date) return val.toISOString().split('T')[0];
+    const s = String(val).trim();
+    // Try parsing anything that looks like a date
+    const parsed = new Date(s);
+    if (!isNaN(parsed.getTime()) && s.length >= 8) return parsed.toISOString().split('T')[0];
+    return s;
+  };
+
+  const downloadSummaryCSV = () => {
+    if (!bulkUploadResults || bulkUploadResults.length === 0) return;
+    
+    let csvContent = "";
+    // Header depends on category
+    let header = "";
+    if (activeCategory === 'Webinar') header = "Webinar Title,Author Name,Date,Time,Unique Code";
+    else if (activeCategory === 'Internship') header = "Intern Name,Role,Start Date,End Date,Lead,Unique Code";
+    else header = "Recipient Name,Role/Domain,Issued Date,Details,Unique Code";
+    
+    csvContent += header + "\n";
+    
+    bulkUploadResults.forEach(row => {
+      // Use the real backend-assigned code stored in row.backendCode
+      const realCode = row.backendCode || row.code || '';
+
+      const values = [
+        row.field1,
+        row.field2,
+        row.field3,   // Already normalised at parse time
+        row.field4,
+        row.field5 || '',
+        realCode
+      ];
+      // Wrap each value in quotes; prepend single-quote to code so Excel won't apply scientific notation
+      csvContent += values.map((v, i) => {
+        const s = String(v).replace(/"/g, '""');
+        if (i === values.length - 1) return `"'${s}"`; // code column: force text
+        return `"${s}"`;
+      }).join(",") + "\n";
+    });
+    
+    // ✅ UTF-8 BOM (\ufeff) for Excel compatibility
+    const blob = new Blob(["\ufeff", csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.setAttribute("href", url);
+    link.setAttribute("download", `Tiesverse_Summary_${activeCategory}_${new Date().toISOString().split('T')[0]}.csv`);
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  };
 
 
   const handleLoginSubmit = async (e) => {
@@ -138,20 +208,40 @@ function App() {
 
   const handleAdminInputChange = (e) => setAdminFormData({ ...adminFormData, [e.target.name]: e.target.value });
   
-  const parseCSV = (file) => {
+  const parseFile = (file) => {
     return new Promise((resolve, reject) => {
       const reader = new FileReader();
       reader.onload = (e) => {
-        const text = e.target.result;
-        const rows = text.split('\n').filter(row => row.trim().length > 0);
-        const data = rows.slice(1).map(row => {
-          const values = row.split(',').map(v => v.trim());
-          return { field1: values[0]||'', field2: values[1]||'', field3: values[2]||'', field4: values[3]||'', field5: values[4]||'' };
-        });
-        resolve(data);
+        try {
+          const data = new Uint8Array(e.target.result);
+          // cellDates:false so we get raw serial numbers we can normalise reliably
+          const workbook = XLSX.read(data, { type: 'array', cellDates: false });
+          const firstSheetName = workbook.SheetNames[0];
+          const worksheet = workbook.Sheets[firstSheetName];
+
+          // Use defval:'' to avoid undefined cells
+          const jsonData = XLSX.utils.sheet_to_json(worksheet, { header: 1, raw: true, defval: '' });
+
+          // Row 0 is header, slice from row 1
+          const rows = jsonData.slice(1).filter(r => r.some(c => String(c).trim() !== '')).map(row => ({
+            field1: String(row[0] || '').trim(),
+            field2: String(row[1] || '').trim(),
+            field3: normalizeDate(row[2]),
+            field4: normalizeDate(row[3]),
+            field5: String(row[4] || '').trim()
+          }));
+
+          if (rows.length === 0) {
+            reject('The file is empty or has no data rows.');
+          } else {
+            resolve(rows);
+          }
+        } catch (err) {
+          reject('Error parsing Excel/CSV file: ' + err.message);
+        }
       };
-      reader.onerror = reject;
-      reader.readAsText(file);
+      reader.onerror = () => reject('File reading failed.');
+      reader.readAsArrayBuffer(file);
     });
   };
 
@@ -160,25 +250,83 @@ function App() {
     setLoading(true);
     setMessage('');
     setSuccessCode(null);
+    setBulkUploadResults([]);
 
     try {
+      const generatedCode = generateUniqueCode();
       let payload = { action: activeTab === 'single' ? 'single_upload' : 'bulk_upload', category: activeCategory };
-      if (activeTab === 'single') { payload.data = adminFormData; } else {
-        if (!csvFile) { setMessage("Please select a CSV file."); setLoading(false); return; }
-        payload.data = await parseCSV(csvFile);
+
+      if (activeTab === 'single') {
+        payload.data = { ...adminFormData, code: generatedCode };
+      } else {
+        if (!csvFile) { setMessage('Please select a file.'); setLoading(false); return; }
+        const rows = await parseFile(csvFile);
+        // Pre-generate codes; backend may override them, we'll reconcile after
+        const enrichedData = rows.map(row => ({ ...row, code: generateUniqueCode() }));
+        payload.data = enrichedData;
+
+        // Send to backend
+        const response = await fetch(API_URL, { method: 'POST', body: JSON.stringify(payload), headers: { 'Content-Type': 'text/plain;charset=utf-8' } });
+        const result = await response.json();
+
+        if (result.success) {
+          setMessage(result.message || 'Success! Data synced to database.');
+          setSuccessCode('BATCH_COMPLETE');
+          setCsvFile(null);
+          if (fileInputRef.current) fileInputRef.current.value = '';
+
+          // ✅ KEY FIX: Fetch actual backend-assigned codes for each candidate
+          // We search by name and match back to our uploaded rows
+          let finalResults = [...enrichedData];
+          try {
+            const nameQueries = enrichedData.map(r =>
+              fetch(API_URL, {
+                method: 'POST',
+                body: JSON.stringify({ action: 'search_users', query: r.field1 }),
+                headers: { 'Content-Type': 'text/plain;charset=utf-8' }
+              }).then(r => r.json())
+            );
+            const allSearchResults = await Promise.all(nameQueries);
+            allSearchResults.forEach((searchResult, idx) => {
+              if (searchResult.success && searchResult.results && searchResult.results.length > 0) {
+                // Find the best match: same name and category
+                const match = searchResult.results.find(
+                  r => r.primaryName?.toLowerCase() === enrichedData[idx].field1.toLowerCase()
+                ) || searchResult.results[0];
+                if (match?.code) {
+                  finalResults[idx] = { ...finalResults[idx], backendCode: match.code };
+                }
+              }
+            });
+          } catch (_) {
+            // If lookup fails, summary will use the pre-generated codes
+          }
+
+          setBulkUploadResults(finalResults);
+        } else {
+          setMessage(result.error || 'Upload failed.');
+          setBulkUploadResults([]);
+        }
+
+        setLoading(false);
+        return;
       }
 
+      // Single upload path
       const response = await fetch(API_URL, { method: 'POST', body: JSON.stringify(payload), headers: { 'Content-Type': 'text/plain;charset=utf-8' } });
       const result = await response.json();
-      
+
       if (result.success) {
-        setMessage(result.message || 'Success!');
-        if (result.code) setSuccessCode(result.code);
+        setMessage(result.message || 'Success! Data synced to database.');
+        setSuccessCode(result.code || generatedCode);
         setAdminFormData({ field1: '', field2: '', field3: '', field4: '', field5: '' });
-        setCsvFile(null);
-        if (fileInputRef.current) fileInputRef.current.value = "";
-      } else { setMessage(result.error || 'Upload failed.'); }
-    } catch (error) { setMessage('Network error.'); }
+      } else {
+        setMessage(result.error || 'Upload failed.');
+      }
+    } catch (error) {
+      setMessage('Network error. Please check your connection.');
+      setBulkUploadResults([]);
+    }
     setLoading(false);
   };
 
@@ -445,13 +593,13 @@ function App() {
               
               <div className="flex bg-[#030303] p-1.5 rounded-xl mb-8 border border-white/[0.03] shadow-inner">
                 <button onClick={() => {setActiveTab('single'); setMessage(''); setSuccessCode(null);}} className={`flex-1 py-3 text-xs font-bold uppercase tracking-widest rounded-lg transition-all duration-300 ${activeTab === 'single' ? 'bg-white/[0.08] text-white shadow-sm border border-white/5' : 'text-gray-600 hover:text-gray-400 border border-transparent'}`}>Single Issuance</button>
-                <button onClick={() => {setActiveTab('bulk'); setMessage(''); setSuccessCode(null);}} className={`flex-1 py-3 text-xs font-bold uppercase tracking-widest rounded-lg transition-all duration-300 ${activeTab === 'bulk' ? 'bg-white/[0.08] text-white shadow-sm border border-white/5' : 'text-gray-600 hover:text-gray-400 border border-transparent'}`}>Batch Processor (CSV)</button>
+                <button onClick={() => {setActiveTab('bulk'); setMessage(''); setSuccessCode(null);}} className={`flex-1 py-3 text-xs font-bold uppercase tracking-widest rounded-lg transition-all duration-300 ${activeTab === 'bulk' ? 'bg-white/[0.08] text-white shadow-sm border border-white/5' : 'text-gray-600 hover:text-gray-400 border border-transparent'}`}>Batch Processor (Excel/CSV)</button>
               </div>
 
               <form onSubmit={handleAdminSubmit} className="space-y-5">
                 {activeTab === 'single' ? renderDynamicFields() : (
                   <div className="border-2 border-dashed border-white/10 hover:border-orange-500/50 rounded-2xl p-12 text-center transition-all duration-300 bg-[#050505] group">
-                    <input type="file" accept=".csv" onChange={e => setCsvFile(e.target.files[0])} className="hidden" id="csv-upload" ref={fileInputRef}/>
+                    <input type="file" accept=".csv, .xlsx, .xls" onChange={e => setCsvFile(e.target.files[0])} className="hidden" id="csv-upload" ref={fileInputRef}/>
                     <label htmlFor="csv-upload" className="cursor-pointer flex flex-col items-center">
                       <div className="w-16 h-16 rounded-full bg-white/[0.02] border border-white/[0.05] flex items-center justify-center mb-5 group-hover:bg-orange-500/10 group-hover:border-orange-500/30 transition-all duration-300 shadow-inner">
                         <svg className="w-7 h-7 text-gray-500 group-hover:text-orange-500 transition-colors" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.5" d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12" /></svg>
@@ -471,8 +619,20 @@ function App() {
               {successCode && (
                 <div className="mt-8 p-8 bg-[#050505] border border-orange-500/30 rounded-2xl text-center shadow-[inset_0_0_20px_rgba(0,0,0,0.8),0_0_30px_rgba(249,115,22,0.1)] relative overflow-hidden">
                   <div className="absolute top-0 left-0 w-full h-[2px] bg-gradient-to-r from-transparent via-orange-500 to-transparent opacity-50"></div>
-                  <p className="text-[10px] text-orange-500 mb-3 font-bold uppercase tracking-[0.3em]">Official Code Generated</p>
-                  <p className="text-4xl md:text-5xl font-mono font-bold text-white tracking-[0.2em] drop-shadow-[0_0_15px_rgba(255,255,255,0.3)]">{successCode}</p>
+                  <p className="text-[10px] text-orange-500 mb-3 font-bold uppercase tracking-[0.3em]">{successCode === 'BATCH_COMPLETE' ? 'Batch Processed Successfully' : 'Official Code Generated'}</p>
+                  <p className={`${successCode === 'BATCH_COMPLETE' ? 'text-2xl' : 'text-4xl md:text-5xl'} font-mono font-bold text-white tracking-[0.2em] drop-shadow-[0_0_15px_rgba(255,255,255,0.3)]`}>
+                    {successCode === 'BATCH_COMPLETE' ? `${bulkUploadResults.length} Records Enrolled` : successCode}
+                  </p>
+                  
+                  {bulkUploadResults.length > 0 && (
+                    <button 
+                      onClick={downloadSummaryCSV}
+                      className="mt-6 px-6 py-3 rounded-xl border border-white/10 bg-white/5 text-white text-[10px] font-bold uppercase tracking-widest hover:bg-white/10 transition-all flex items-center gap-2 mx-auto"
+                    >
+                      <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" /></svg>
+                      Download Enrolment Summary (CSV)
+                    </button>
+                  )}
                 </div>
               )}
             </div>
